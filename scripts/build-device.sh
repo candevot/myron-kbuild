@@ -130,21 +130,23 @@ apply_list() { for f in "$@"; do apply_patch "$f"; done; }
 # ---------------------------------------------------------------- SUSFS
 if on "${USE_SUSFS:-true}"; then
   log "SUSFS（多源尝试，失败不阻塞编译）"
+  set +e
   SUSFS_DIR="$SRCS/susfs"
   got=0
   if [ ! -d "$SUSFS_DIR" ]; then
-    for br in "gki-${ANDROID}-${KVER}" "gki-${ANDROID}-${KVER}-lts" ""; do
+    for br in "gki-android${ANDROID}-${KVER}" "gki-android${ANDROID}-${KVER}-lts" "gki-${ANDROID}-${KVER}" ""; do
       url="https://gitlab.com/simonpunk/susfs4ksu.git"
+      rm -rf "$SUSFS_DIR"
       if [ -n "$br" ]; then
         log "  clone 分支 $br"
-        if timeout 300 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >"$WORK/susfs-clone.log" 2>&1; then got=1; break; fi
-        log "    失败: $(tail -1 "$WORK/susfs-clone.log" | cut -c1-140)"
+        timeout 120 git clone --depth=1 --single-branch -b "$br" "$url" "$SUSFS_DIR" >"$WORK/susfs-clone.log" 2>&1
       else
-        log "  clone 默认分支"
-        if timeout 300 git clone --depth=1 "$url" "$SUSFS_DIR" >"$WORK/susfs-clone.log" 2>&1; then got=1; break; fi
-        log "    失败: $(tail -1 "$WORK/susfs-clone.log" | cut -c1-140)"
+        log "  clone 默认分支（浅拉，只取补丁目录）"
+        timeout 180 git clone --depth=1 --filter=blob:none --sparse "$url" "$SUSFS_DIR" >"$WORK/susfs-clone.log" 2>&1 \
+          && git -C "$SUSFS_DIR" sparse-checkout set kernel_patches >/dev/null 2>&1
       fi
-      rm -rf "$SUSFS_DIR"
+      if [ -d "$SUSFS_DIR/kernel_patches" ]; then got=1; break; fi
+      log "    失败: $(tail -1 "$WORK/susfs-clone.log" 2>/dev/null | cut -c1-130)"
     done
   else
     got=1
@@ -155,8 +157,8 @@ if on "${USE_SUSFS:-true}"; then
     if [ -n "$sp" ]; then
       log "  补丁: $(basename "$sp")"
       apply_patch "$sp"
-      cp -a "$SUSFS_DIR"/kernel_patches/fs/. common/fs/ 2>/dev/null || true
-      cp -a "$SUSFS_DIR"/kernel_patches/include/linux/. common/include/linux/ 2>/dev/null || true
+      cp -a "$SUSFS_DIR"/kernel_patches/fs/. common/fs/ 2>/dev/null
+      cp -a "$SUSFS_DIR"/kernel_patches/include/linux/. common/include/linux/ 2>/dev/null
       extra_cfg "CONFIG_KSU_SUSFS=y"
       fixdir="$(ls -d "$SRCS"/patches/*/susfs_fix_patches/* 2>/dev/null | sort -V | tail -1)"
       [ -n "${fixdir:-}" ] && apply_list "$fixdir"/*.patch
@@ -166,6 +168,7 @@ if on "${USE_SUSFS:-true}"; then
   else
     log "  ! SUSFS 源不可达，本轮不带 SUSFS 继续编译"
   fi
+  set -e
 fi
 
 # ---------------------------------------------------------------- BBG 防格
