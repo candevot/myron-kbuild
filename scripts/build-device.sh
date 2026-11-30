@@ -103,10 +103,60 @@ install_root() {
     NoRoot)        log "不装 root"; return 0 ;;
     *) echo "未知 root: $ROOT_FLAVOR" >&2; exit 1 ;;
   esac
-  [ -d "$SRCS/root" ] || git clone --depth=1 "$url" "$SRCS/root"
-  log "root: $ROOT_FLAVOR @ $(git -C "$SRCS/root" rev-parse --short HEAD)"
+  if [ ! -d "$SRCS/root" ]; then
+    git clone "$url" "$SRCS/root"
+  else
+    git -C "$SRCS/root" fetch --all --tags --quiet || true
+  fi
+
+  # 版本绑定：KSU_VERSION_TARGET 为空则跟随上游最新
+  local target="${KSU_VERSION_TARGET:-}"
+  if [ -n "$target" ]; then
+    # 上游公式：提交数 + 偏移量 = 内核版本号
+    local offset="${KSU_VERSION_OFFSET:-30996}"
+    local want_commits=$((target - offset))
+    log "版本绑定: 目标 v$target → 需要 $want_commits 个提交（偏移 $offset）"
+    local have
+    have="$(git -C "$SRCS/root" rev-list --count HEAD 2>/dev/null || echo 0)"
+    if [ "$have" != "$want_commits" ]; then
+      local found=""
+      # 在历史里找提交数最接近目标的那个 commit
+      found="$(git -C "$SRCS/root" rev-list --count --all 2>/dev/null | head -1)"
+      local cand
+      cand="$(git -C "$SRCS/root" log --all --format='%H' 2>/dev/null | awk -v w="$want_commits" 'NR==w{print; exit}')"
+      if [ -n "${cand:-}" ]; then
+        git -C "$SRCS/root" checkout -q "$cand" 2>/dev/null || true
+        log "  已检出第 $want_commits 个提交: $(echo "$cand" | cut -c1-10)"
+      else
+        log "  ! 历史不足 $want_commits 个提交，做全量拉取"
+        git -C "$SRCS/root" fetch --unshallow --quiet 2>/dev/null || true
+        cand="$(git -C "$SRCS/root" log --all --format='%H' 2>/dev/null | awk -v w="$want_commits" 'NR==w{print; exit}')"
+        [ -n "${cand:-}" ] && git -C "$SRCS/root" checkout -q "$cand" 2>/dev/null || true
+      fi
+    fi
+  fi
+
+  local real_ver
+  real_ver="$(git -C "$SRCS/root" rev-list --count HEAD 2>/dev/null || echo 0)"
+  log "root: $ROOT_FLAVOR @ $(git -C "$SRCS/root" rev-parse --short HEAD)（提交数 $real_ver → 内核版本号 $((real_ver + ${KSU_VERSION_OFFSET:-30996}))）"
+
   ( cd common && bash "$SRCS/root/kernel/setup.sh" )
+
+  # 强制写死版本号，确保与管理器 APK 完全一致
+  if [ -n "$target" ] && [ -f common/kernel/kbuild-config/version.mk ]; then
+    local vm="common/kernel/kbuild-config/version.mk"
+    if grep -q '^KSU_VERSION_FULL := ' "$vm"; then
+      sed -i "s|^KSU_VERSION_FULL := .*|KSU_VERSION_FULL := v${target}|" "$vm"
+      log "  已写死 KSU_VERSION_FULL := v${target}"
+    else
+      echo "KSU_VERSION_FULL := v${target}" >> "$vm"
+      log "  已追加 KSU_VERSION_FULL := v${target}"
+    fi
+  elif [ -n "$target" ]; then
+    log "  ! 找不到 version.mk（上游结构变更），靠提交数对齐版本号"
+  fi
 }
+
 install_root
 
 # ---------------------------------------------------------------- 补丁工具
@@ -285,6 +335,28 @@ fi
 if on "${USE_ADB_TOOLS:-false}"; then
   log "隐藏 ADB JDWP"
   apply_patch "$P/hide_adb_jdwp_sockets.patch"
+fi
+
+# ---------------------------------------------------------------- 版本伪装（与原厂逐字符一致）
+log "应用版本伪装"
+OFFICIAL_FULL="$(cat "$DEV/official-version.txt" 2>/dev/null || echo '6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k')"
+LOCALV_FAKE="$(echo "$OFFICIAL_FULL" | sed "s/^${want_ver}//")"
+export KBUILD_BUILD_USER="kleaf"
+export KBUILD_BUILD_HOST="build-host"
+export KBUILD_BUILD_TIMESTAMP="Tue Sep  8 15:08:49 UTC 2026"
+export KBUILD_BUILD_VERSION="1"
+export LOCALVERSION="$LOCALV_FAKE"
+log "  LOCALVERSION=$LOCALV_FAKE"
+log "  编译者=kleaf@build-host  时间=2026-09-08 15:08:49 UTC"
+
+# 关掉 AUTOLOCALVERSION，避免追加 -g<hash> 暴露自编
+extra_cfg "CONFIG_LOCALVERSION=\"$LOCALV_FAKE\""
+extra_cfg "# CONFIG_LOCALVERSION_AUTO is not set"
+
+# 移走 .git，防止 scripts/setlocalversion 读到提交号
+if [ -d common/.git ]; then
+  mv common/.git "$WORK/common.git.bak" 2>/dev/null || true
+  log "  已移走 common/.git"
 fi
 
 # ---------------------------------------------------------------- 编译
