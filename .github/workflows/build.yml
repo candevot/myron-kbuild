@@ -23,9 +23,13 @@ on:
         type: string
         default: Myron-GKI
       pin_kernel_version:
-        description: "把源码版本号对齐到原厂（vermagic 必须一致，否则 vendor 模块不加载）"
+        description: "锁定内核版本号为 6.12.69（vermagic 必须一致）"
         type: boolean
         default: true
+      use_stock_config:
+        description: "用原厂 config（关=谷歌通用 gki_defconfig）"
+        type: boolean
+        default: false
 
       # ---------- 默认开启 ----------
       use_bbg:
@@ -98,12 +102,8 @@ on:
         description: "内核日志降噪"
         type: boolean
         default: false
-      use_usbadb_gate:
-        description: "usbadb-gate USB 调试闸门"
-        type: boolean
-        default: false
-      use_hide_adb:
-        description: "隐藏 ADB JDWP 套接字"
+      use_adb_tools:
+        description: "ADB 相关（usbadb 闸门 + 隐藏 JDWP）"
         type: boolean
         default: false
 
@@ -170,6 +170,7 @@ jobs:
           ROOT_FLAVOR: ${{ inputs.root_flavor }}
           BRAND: ${{ inputs.brand }}
           PIN_KERNEL_VERSION: ${{ inputs.pin_kernel_version }}
+          USE_STOCK_CONFIG: ${{ inputs.use_stock_config }}
           USE_BBG: ${{ inputs.use_bbg }}
           USE_SUSFS: ${{ inputs.use_susfs }}
           USE_ADIOS: ${{ inputs.use_adios }}
@@ -187,8 +188,7 @@ jobs:
           USE_SCHED_OPT: ${{ inputs.use_sched_opt }}
           USE_STANDBY_OPT: ${{ inputs.use_standby_opt }}
           USE_LOG_QUIET: ${{ inputs.use_log_quiet }}
-          USE_USBADB_GATE: ${{ inputs.use_usbadb_gate }}
-          USE_HIDE_ADB: ${{ inputs.use_hide_adb }}
+          USE_ADB_TOOLS: ${{ inputs.use_adb_tools }}
         run: bash scripts/build-device.sh
 
       - name: Upload artifacts

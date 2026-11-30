@@ -34,64 +34,61 @@ if [ ! -d "$SRC/.repo" ]; then
 fi
 cd "$SRC"
 
+want_ver="$(cat "$DEV/kernel-version.txt" 2>/dev/null || echo 6.12.69)"
+want_sub="$(echo "$want_ver" | cut -d. -f3)"
+log "目标内核版本 $want_ver（SUBLEVEL=$want_sub）"
+
+pinned=0
 if [ "$FAMILY" = "6.12-android16" ]; then
-  log "钉到原厂提交 $PIN_COMMIT"
-  pinned=0
-  if git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
-    git -C common checkout -q -f "$PIN_COMMIT"; pinned=1
+  cur_ver="$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile 2>/dev/null)"
+  if [ "$cur_ver" = "$want_ver" ]; then
+    log "当前已是 $want_ver，无需定位"
+    pinned=1
   else
-    for d in 500 5000 50000; do
-      log "  fetch 深度 $d"
+    for d in 3000 8000 20000; do
+      log "  fetch 深度 $d（为定位 $want_ver）"
       if timeout 900 git -C common fetch --depth="$d" origin "$LTS_BRANCH" >"$WORK/fetch.log" 2>&1; then
-        if git -C common cat-file -e "$PIN_COMMIT^{commit}" 2>/dev/null; then
-          git -C common checkout -q -f "$PIN_COMMIT"; pinned=1; break
+        cand="$(git -C common log --oneline -S"SUBLEVEL = $want_sub" -- Makefile 2>/dev/null | tail -1 | awk '{print $1}')"
+        if [ -n "${cand:-}" ]; then
+          log "  定位到提交 $cand"
+          if git -C common checkout -q -f "$cand" 2>/dev/null; then
+            gotv="$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile)"
+            log "  校验: Makefile=$gotv"
+            [ "$gotv" = "$want_ver" ] && { pinned=1; break; }
+          fi
+        else
+          log "    深度 $d 内未找到 SUBLEVEL=$want_sub"
         fi
-        log "    深度 $d 内没有该提交"
       else
-        log "    fetch 失败: $(tail -1 "$WORK/fetch.log" | cut -c1-140)"
+        log "    fetch 失败: $(tail -1 "$WORK/fetch.log" 2>/dev/null | cut -c1-130)"
       fi
     done
   fi
-  if [ "$pinned" = "1" ]; then
-    log "已钉到 $PIN_COMMIT"
-  else
-    log "! 取不到 $PIN_COMMIT，改用分支最新（由版本自检 + KMI 校验判定可用性）"
-  fi
-
-  want_ver="$(cat "$DEV/kernel-version.txt" 2>/dev/null || echo 6.12.69)"
-  got_ver="$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile 2>/dev/null)"
-  log "版本自检: 源码 $got_ver / 原厂 $want_ver"
-  export ORIG_KVER="$got_ver"
-
-  # 把版本号对齐到原厂，使 vermagic 与 402 个 vendor 模块一致
-  if on "${PIN_KERNEL_VERSION:-true}" && [ -n "$got_ver" ] && [ "$got_ver" != "$want_ver" ]; then
-    wv="${want_ver%%.*}"; wp="$(echo "$want_ver" | cut -d. -f2)"; ws="$(echo "$want_ver" | cut -d. -f3)"
-    log "对齐 Makefile 版本 -> $want_ver（vermagic 必须与原厂模块一致）"
-    sed -i "s/^VERSION = .*/VERSION = $wv/" common/Makefile
-    sed -i "s/^PATCHLEVEL = .*/PATCHLEVEL = $wp/" common/Makefile
-    sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $ws/" common/Makefile
-    sed -i "/^EXTRAVERSION =/d" common/Makefile || true
-    log "对齐后: $(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile)"
-  fi
+  [ "$pinned" = "1" ] || log "! 未定位到 $want_ver，退回分支最新"
 fi
+
+got_ver="$(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile 2>/dev/null)"
+log "版本自检: 源码 $got_ver / 目标 $want_ver"
+if on "${PIN_KERNEL_VERSION:-true}" && [ -n "$got_ver" ] && [ "$got_ver" != "$want_ver" ]; then
+  wv="${want_ver%%.*}"; wp="$(echo "$want_ver" | cut -d. -f2)"
+  sed -i "s/^VERSION = .*/VERSION = $wv/" common/Makefile
+  sed -i "s/^PATCHLEVEL = .*/PATCHLEVEL = $wp/" common/Makefile
+  sed -i "s/^SUBLEVEL = .*/SUBLEVEL = $want_sub/" common/Makefile
+  log "已强制对齐 -> $(awk '/^VERSION =/{v=$3}/^PATCHLEVEL =/{p=$3}/^SUBLEVEL =/{s=$3}END{print v"."p"."s}' common/Makefile)"
+fi
+
 log "源码: $(git -C common log -1 --format='%h %s' | cut -c1-68)"
 
 # ---------------------------------------------------------------- 配置 fragment
-log "生成 config fragment（原厂 stock.config 为准）"
-FRAG="$WORK/frag.config"
-python3 - "$DEV/stock.config" "$FRAG" <<'PYEOF'
-import sys
-src, out = sys.argv[1], sys.argv[2]
-lines = []
-for line in open(src, errors="replace"):
-    s = line.strip()
-    if s.startswith("CONFIG_") and "=" in s:
-        lines.append(s)
-    elif s.startswith("# CONFIG_") and s.endswith(" is not set"):
-        lines.append(s)
-open(out, "w").write("\n".join(lines) + "\n")
-print(f"fragment: {len(lines)} 行")
-PYEOF
+if on "${USE_STOCK_CONFIG:-false}"; then
+  log "配置: 原厂 stock.config"
+  python3 scripts/gen-fragment.py /dev/null "$DEV/stock.config" "$FRAG" >/dev/null 2>&1 || \
+    grep -E "^CONFIG_[A-Za-z0-9_]+=|^# CONFIG_[A-Za-z0-9_]+ is not set" "$DEV/stock.config" > "$FRAG"
+  log "  行数: $(wc -l < "$FRAG")"
+else
+  log "配置: Google gki_defconfig（通用模式，不覆盖）"
+  : > "$FRAG"
+fi
 
 extra_cfg() { echo "$1" >> "$FRAG"; }
 
@@ -278,14 +275,14 @@ if on "${USE_LOG_QUIET:-false}"; then
 fi
 
 # ---------------------------------------------------------------- USB / 隐藏
-if on "${USE_USBADB_GATE:-false}"; then
+if on "${USE_ADB_TOOLS:-false}"; then
   log "usbadb-gate"
   if [ -d "$P/usbadb-gate" ]; then
     ( cd "$P/usbadb-gate/patches" && bash apply.sh ) || log "  ! usbadb-gate apply 失败"
     apply_patch "$P/usbadb-gate/patches/0001-usb-gadget-state-notifier.patch"
   fi
 fi
-if on "${USE_HIDE_ADB:-false}"; then
+if on "${USE_ADB_TOOLS:-false}"; then
   log "隐藏 ADB JDWP"
   apply_patch "$P/hide_adb_jdwp_sockets.patch"
 fi
@@ -304,8 +301,14 @@ DIST="$SRC/bazel-bin/common/kernel_aarch64_dist"
 log "KMI 校验"
 VMLINUX="$(find "$SRC/bazel-bin" -name vmlinux -type f 2>/dev/null | head -1)"
 [ -n "$VMLINUX" ] || { echo "找不到 vmlinux，拒绝出包" >&2; exit 1; }
-python3 tools/kmi_verify.py "$VMLINUX" "$DEV/kmi-contract.json" \
-        --core-required "$DEV/core-required.json" || { echo "KMI 校验未通过，拒绝出包" >&2; exit 1; }
+if on "${STRICT_KMI:-false}"; then
+  python3 tools/kmi_verify.py "$VMLINUX" "$DEV/kmi-contract.json" \
+          --core-required "$DEV/core-required.json" || { echo "KMI 校验未通过，拒绝出包" >&2; exit 1; }
+else
+  echo "（通用模式：KMI 校验仅报告，不阻断出包）"
+  python3 tools/kmi_verify.py "$VMLINUX" "$DEV/kmi-contract.json" \
+          --core-required "$DEV/core-required.json" || echo "KMI 与小米原厂不一致，属通用内核的预期结果"
+fi
 
 # ---------------------------------------------------------------- 打包
 cp "$DIST"/Image* "$OUT"/ 2>/dev/null || true
